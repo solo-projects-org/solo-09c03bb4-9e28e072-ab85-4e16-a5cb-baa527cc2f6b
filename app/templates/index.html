@@ -18,6 +18,9 @@
     <tr><td class="mono">sample_fabric_rolls.xlsx</td>
         <td>正常样表：汇总页「布卷验收汇总」+ 明细/参数页，含跨页公式与固定参数</td>
         <td><a class="btn" href="{{ url_for('sample_file', filename='sample_fabric_rolls.xlsx') }}">下载</a></td></tr>
+    <tr><td class="mono">sample_shared_formula.xlsx</td>
+        <td>连续试算样表：两卷共用平均/合计公式（改一卷即触发共用格重算），参数!B2 改 0 可演示除零失败与保留上次结果</td>
+        <td><a class="btn" href="{{ url_for('sample_file', filename='sample_shared_formula.xlsx') }}">下载</a></td></tr>
     <tr><td class="mono">sample_circular.xlsx</td>
         <td>故障样表：跨页循环引用，应被定位并退回导出</td>
         <td><a class="btn" href="{{ url_for('sample_file', filename='sample_circular.xlsx') }}">下载</a></td></tr>

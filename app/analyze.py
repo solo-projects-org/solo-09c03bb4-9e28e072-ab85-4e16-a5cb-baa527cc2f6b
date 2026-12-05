@@ -75,6 +75,7 @@ class AnalysisResult:
     order: List[Key]  # 拓扑求值顺序
     values: Dict[Key, Any]  # 源簿当前缓存/常量值
     affected: List[Key]  # 受重量影响的公式格（供页面展示）
+    generation: int = 1  # 分析代次：每次重新分析 +1，旧页签据此失效
 
     def has_blocking(self) -> bool:
         return any(p.kind in ("unsupported", "broken", "circular", "data")
@@ -93,6 +94,7 @@ class AnalysisResult:
             "order": [loc(k) for k in self.order],
             "values": {loc(k): v for k, v in self.values.items() if _json_safe(v)},
             "affected": [loc(k) for k in self.affected],
+            "generation": self.generation,
         }
 
     @classmethod
@@ -124,6 +126,7 @@ class AnalysisResult:
             order=[key(x) for x in d["order"]],
             values={key(k): v for k, v in d["values"].items()},
             affected=[key(x) for x in d["affected"]],
+            generation=int(d.get("generation", 1)),
         )
 
 
@@ -157,7 +160,7 @@ def _iter_cells(ws) -> Dict[str, CellInfo]:
 
 
 def analyze(source_path: str, summary_sheet: str,
-            weight_keys: Sequence[Key]) -> AnalysisResult:
+            weight_keys: Sequence[Key], generation: int = 1) -> AnalysisResult:
     wb_f = openpyxl.load_workbook(source_path, data_only=False)
     wb_v = openpyxl.load_workbook(source_path, data_only=True)
     if summary_sheet not in wb_f.sheetnames:
@@ -360,17 +363,18 @@ def analyze(source_path: str, summary_sheet: str,
         order=order,
         values=values,
         affected=affected,
+        generation=generation,
     )
 
 
-def recalc(result: AnalysisResult, new_weights: Dict[Key, float]) -> Dict[Key, float]:
-    """给定新重量值，按拓扑顺序重算受影响公式，返回全部 live 公式格的新值。"""
-    cache: Dict[Key, float] = {}
+def _constant_resolver(result: AnalysisResult, weights: Dict[Key, float],
+                       cache: Dict[Key, float]):
+    """构造解析器：重量格取新值，常量格取分析值，公式格取当前缓存。"""
 
     def resolver(sheet: str, coord: str) -> float:
         k = (sheet, coord)
-        if k in new_weights:
-            return float(new_weights[k])
+        if k in weights:
+            return float(weights[k])
         info = result.cells.get(k)
         if info is None:
             return 0.0
@@ -380,7 +384,7 @@ def recalc(result: AnalysisResult, new_weights: Dict[Key, float]) -> Dict[Key, f
             if k in result.values and isinstance(result.values[k], (int, float)):
                 return float(result.values[k])
             raise F.EvalError(f"{loc(k)} 缺少缓存值，无法重算")
-        raw = new_weights.get(k, result.values.get(k, info.value))
+        raw = weights.get(k, result.values.get(k, info.value))
         if isinstance(raw, bool) or info.data_type == "b":
             raise F.EvalError("引用了布尔值")
         if isinstance(raw, (int, float)):
@@ -389,6 +393,16 @@ def recalc(result: AnalysisResult, new_weights: Dict[Key, float]) -> Dict[Key, f
             return 0.0
         raise F.EvalError(f"引用了文本值 {str(raw)[:30]!r}")
 
+    return resolver
+
+
+def recalc(result: AnalysisResult, new_weights: Dict[Key, float]) -> Dict[Key, float]:
+    """给定新重量值，按拓扑顺序全量重算公式，返回全部 live 公式格的新值。
+
+    每次调用都重新求值每个公式格（完整重算，作为增量试算的对照基准）。
+    """
+    cache: Dict[Key, float] = {}
+    resolver = _constant_resolver(result, new_weights, cache)
     out: Dict[Key, float] = {}
     for k in result.order:
         info = result.cells.get(k)
@@ -402,3 +416,178 @@ def recalc(result: AnalysisResult, new_weights: Dict[Key, float]) -> Dict[Key, f
         if k in result.live:
             out[k] = val
     return out
+
+
+# ---- 连续试算：增量求值引擎 ----------------------------------------------
+
+
+class RecalcEvalError(F.EvalError):
+    """试算求值失败，携带出错格位置（工作表!坐标）。"""
+
+    def __init__(self, location: str, message: str):
+        super().__init__(f"{location} 重算失败：{message}")
+        self.location = location
+
+
+@dataclass
+class RecalcState:
+    """单个页签连续试算的会话状态。
+
+    - weights：上次成功试算使用的整组重量；
+    - values：上次成功试算后全部公式格的取值（live 与非 live 都保留，
+      因为 live 公式可能依赖非 live 公式）；
+    - generation：创建状态时任务的分析代次，任务重新分析后旧状态失效。
+    """
+
+    weights: Dict[Key, float]
+    values: Dict[Key, float]
+    generation: int = 0
+
+    def snapshot(self) -> "RecalcState":
+        return RecalcState(dict(self.weights), dict(self.values), self.generation)
+
+
+def _formula_cells(result: AnalysisResult) -> List[Key]:
+    """拓扑顺序中可求值的全部公式格（复用分析期已解析的 AST，不再解析）。"""
+    return [k for k in result.order
+            if result.cells.get(k) is not None
+            and result.cells[k].data_type == "f"
+            and result.cells[k].ast is not None]
+
+
+def _state_resolver(result: AnalysisResult, weights: Dict[Key, float],
+                    values: Dict[Key, float]):
+    """基于某一成功状态取值的解析器：重量取新值，公式取状态值，常量取分析值。"""
+
+    def resolver(sheet: str, coord: str) -> float:
+        k = (sheet, coord)
+        if k in weights:
+            return float(weights[k])
+        info = result.cells.get(k)
+        if info is None:
+            return 0.0
+        if info.data_type == "f":
+            if k in values:
+                return float(values[k])
+            if k in result.values and isinstance(result.values[k], (int, float)):
+                return float(result.values[k])
+            raise F.EvalError(f"{loc(k)} 缺少缓存值，无法重算")
+        raw = weights.get(k, result.values.get(k, info.value))
+        if isinstance(raw, bool) or info.data_type == "b":
+            raise F.EvalError("引用了布尔值")
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        if raw is None:
+            return 0.0
+        raise F.EvalError(f"引用了文本值 {str(raw)[:30]!r}")
+
+    return resolver
+
+
+def initial_state(result: AnalysisResult, generation: int) -> RecalcState:
+    """页签首次试算前的初始状态：重量取源簿值，公式格全量求值一次。"""
+    weights: Dict[Key, float] = {}
+    for k in result.weight_keys:
+        raw = result.values.get(k)
+        weights[k] = float(raw) if isinstance(raw, (int, float)) else 0.0
+    values: Dict[Key, float] = {}
+    resolver = _state_resolver(result, weights, values)
+    for k in _formula_cells(result):
+        info = result.cells[k]
+        try:
+            values[k] = F.evaluate(info.ast, resolver)
+        except F.EvalError as exc:
+            raise RecalcEvalError(loc(k), str(exc)) from exc
+    return RecalcState(weights=weights, values=values, generation=generation)
+
+
+def _lookup_value(result: AnalysisResult, weights: Dict[Key, float],
+                  values: Dict[Key, float], k: Key) -> float:
+    """取某格在给定重量/公式值状态下的数值（文本/布尔由求值期另行报错）。"""
+    if k in weights:
+        return float(weights[k])
+    info = result.cells.get(k)
+    if info is not None and info.data_type == "f":
+        return float(values[k])
+    raw = weights.get(k, result.values.get(k, info.value if info else None))
+    if isinstance(raw, bool):
+        raise F.EvalError("引用了布尔值")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if raw is None:
+        return 0.0
+    raise F.EvalError(f"引用了文本值 {str(raw)[:30]!r}")
+
+
+def trial_recalc(
+    result: AnalysisResult,
+    state: RecalcState,
+    new_weights: Dict[Key, float],
+) -> Tuple[RecalcState, List[Key], Dict[Key, float]]:
+    """一轮连续试算：只重算“直接引用值发生变化”可达的公式格。
+
+    每个公式格在本轮至多求值一次；求值在临时副本上进行，任一格失败则
+    原状态（上次成功结果）原样保留，异常携带出错格位置。
+
+    返回 (新状态, 本轮实际求值的公式格（按拓扑序）, 仅含变化格的 live 差值)。
+    """
+    if state.generation != result.generation:
+        raise ValueError("任务已重新分析，旧试算状态失效")
+
+    formula_set = set(_formula_cells(result))
+    # 反向依赖：dep -> 引用它的公式格（dep 可以是重量格、常量格或其他公式格）
+    reverse: Dict[Key, List[Key]] = {}
+    for k in formula_set:
+        for dep in result.cells[k].deps:
+            reverse.setdefault(dep, []).append(k)
+
+    # 种子：重量相对上次成功值发生变化的重量格
+    changed_weights: Set[Key] = {
+        k for k in result.weight_keys
+        if float(new_weights.get(k, state.weights.get(k, 0.0)))
+        != float(state.weights.get(k, 0.0))}
+
+    # 结构上可能受影响的公式格（沿反向依赖闭包），后续还需按“直接引用值是否
+    # 真的变化”再筛一遍，避免值未变的格被无谓重算与级联。
+    candidates: Set[Key] = set()
+    stack = list(changed_weights)
+    while stack:
+        cur = stack.pop()
+        for parent in reverse.get(cur, []):
+            if parent not in candidates:
+                candidates.add(parent)
+                stack.append(parent)
+
+    # 在副本上求值，失败不污染上次成功状态
+    next_weights = dict(state.weights)
+    next_weights.update({k: float(v) for k, v in new_weights.items()})
+    next_values = dict(state.values)
+    resolver = _state_resolver(result, next_weights, next_values)
+    eval_order: List[Key] = []
+
+    # 拓扑序保证依赖先于自身；每个公式格本轮至多求值一次
+    for k in result.order:
+        if k not in candidates:
+            continue
+        info = result.cells[k]
+        # 只有“直接引用的值”相对上次成功状态发生变化才真正重算
+        if all(_lookup_value(result, next_weights, next_values, dep)
+               == _lookup_value(result, state.weights, state.values, dep)
+               for dep in info.deps):
+            continue
+        try:
+            next_values[k] = F.evaluate(info.ast, resolver)
+        except F.EvalError as exc:
+            raise RecalcEvalError(loc(k), str(exc)) from exc
+        eval_order.append(k)
+
+    new_state = RecalcState(weights=next_weights, values=next_values,
+                            generation=state.generation)
+    # 只回传取值真正变化的 live 公式格
+    delta: Dict[Key, float] = {}
+    for k in result.affected:
+        new_val = new_state.values.get(k)
+        old_val = state.values.get(k)
+        if new_val != old_val:
+            delta[k] = new_val
+    return new_state, eval_order, delta

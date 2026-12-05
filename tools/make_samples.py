@@ -72,6 +72,59 @@ def build_normal(path: str) -> None:
     wb.save(path)
 
 
+def build_shared(path: str) -> None:
+    """两卷共用公式的样表：平均克重与合计格同时引用两卷，演示增量试算。
+
+    - 明细!D2/D3 净重、汇总!E2/E3 克重为每卷各自的公式；
+    - 汇总!B5 平均克重 =(E2+E3)/2、E5 总克重 =E2+E3 同时引用两卷，
+      即“两卷共用一个公式格”，改任一卷都会触发它重算；
+    - 汇总!G2 =E2/参数!B2，参数!B2 为 0 时触发除零，用于演示试算失败定位
+      （默认给 1，页面上把 参数!B2 配成重量格改成 0 即可复现）。
+    """
+    wb = openpyxl.Workbook()
+    summary = wb.active
+    summary.title = "布卷验收汇总"
+    _header(summary, 1, ["卷号", "长度(米)", "总重量(kg)", "回潮率",
+                         "克重(g/m²)", "备注", "校验克重"])
+    detail = wb.create_sheet("明细")
+    _header(detail, 1, ["卷号", "皮重(kg)", "毛重(kg)", "净重(kg)", "长度(米)"])
+    param = wb.create_sheet("参数")
+    param["A1"] = "回潮率"
+    param["B1"] = 0.085
+    param["A2"] = "校验除数"
+    param["B2"] = 1
+
+    rolls = [
+        ("R-101", 1.2, 25.6, 100),
+        ("R-102", 1.0, 30.4, 120),
+    ]
+    for i, (name, tare, gross, length) in enumerate(rolls, start=2):
+        detail.cell(row=i, column=1, value=name)
+        detail.cell(row=i, column=2, value=tare)
+        detail.cell(row=i, column=3, value=gross)           # 毛重＝可改重量格
+        detail.cell(row=i, column=4, value=f"=C{i}-B{i}")   # 净重
+        detail.cell(row=i, column=5, value=length)
+
+        summary.cell(row=i, column=1, value=name)
+        summary.cell(row=i, column=2, value=f"=明细!E{i}")
+        summary.cell(row=i, column=3, value=f"=明细!D{i}")
+        summary.cell(row=i, column=4, value="=参数!B1")
+        summary.cell(
+            row=i, column=5,
+            value=f"=明细!D{i}*1000*(1+参数!B1)/明细!E{i}/参数!B2")
+        summary.cell(row=i, column=6, value="待复称")
+        # 共用参数!B2 做除数：B2 改成 0 时在此格报除零
+        summary.cell(row=i, column=7, value=f"=E{i}/参数!B2")
+
+    # 两卷共用的公式格：平均克重、总克重、总净重同时引用 E2/E3（D2/D3）
+    summary["A5"] = "两卷合计/均值"
+    summary["A5"].font = BOLD
+    summary["B5"] = "=(E2+E3)/2"     # 平均克重：两卷共用
+    summary["C5"] = "=C2+C3"         # 总净重
+    summary["E5"] = "=E2+E3"         # 总克重：两卷共用
+    wb.save(path)
+
+
 def build_circular(path: str) -> None:
     """明细!F2 与 汇总!E2 通过跨页公式互相依赖，构成循环。"""
     wb = openpyxl.Workbook()
@@ -142,6 +195,7 @@ def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     builders = {
         "sample_fabric_rolls.xlsx": build_normal,
+        "sample_shared_formula.xlsx": build_shared,
         "sample_circular.xlsx": build_circular,
         "sample_broken_link.xlsx": build_broken,
         "sample_unsupported.xlsx": build_unsupported,
